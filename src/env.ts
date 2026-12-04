@@ -33,7 +33,10 @@ export type R2Objects = {
 };
 
 export type R2Bucket = {
-	get(key: string): Promise<R2ObjectBody | null>;
+	get(
+		key: string,
+		options?: { onlyIf?: Headers },
+	): Promise<R2ObjectBody | R2Object | null>;
 	head(key: string): Promise<R2Object | null>;
 	put(
 		key: string,

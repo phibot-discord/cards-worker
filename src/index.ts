@@ -109,21 +109,56 @@ function card(
 	});
 }
 
+function etagMatches(header: string | null, httpEtag: string): boolean {
+	if (!header) return false;
+	const norm = (s: string) => s.trim().replace(/^W\//i, "");
+	const target = norm(httpEtag);
+	return header
+		.split(",")
+		.some((part) => part.trim() === "*" || norm(part) === target);
+}
+
+function notModified(
+	req: Request,
+	env: Env,
+	object: R2Object,
+	link: VerifiedLink,
+): Response {
+	return new Response(null, {
+		status: 304,
+		headers: headers(req, env, {
+			ETag: object.httpEtag,
+			"Cache-Control": link.cacheControl ?? DEFAULT_CACHE_CONTROL,
+		}),
+	});
+}
+
 async function read(
 	req: Request,
 	env: Env,
 	link: VerifiedLink,
 ): Promise<Response> {
+	const inm = req.headers.get("if-none-match");
 	if (req.method === "HEAD") {
 		const object = await env.CARDS.head(link.key);
-		return object
-			? card(req, env, object, null, link)
-			: text(req, env, 404, "not found\n");
+		if (!object) return text(req, env, 404, "not found\n");
+		return etagMatches(inm, object.httpEtag)
+			? notModified(req, env, object, link)
+			: card(req, env, object, null, link);
 	}
-	const object = await env.CARDS.get(link.key);
-	return object
-		? card(req, env, object, object.body, link)
-		: text(req, env, 404, "not found\n");
+	const object = inm
+		? await env.CARDS.get(link.key, { onlyIf: req.headers })
+		: await env.CARDS.get(link.key);
+	if (!object) return text(req, env, 404, "not found\n");
+	const body =
+		"body" in object && object.body instanceof ReadableStream
+			? object.body
+			: null;
+	if (!body || etagMatches(inm, object.httpEtag)) {
+		if (body) await body.cancel();
+		return notModified(req, env, object, link);
+	}
+	return card(req, env, object, body, link);
 }
 
 async function readBody(req: Request): Promise<Uint8Array | "empty" | "large"> {

@@ -1008,3 +1008,26 @@ test("WebP cards are stored and served as image/webp", async () => {
 	assert.equal(getRes.headers.get("content-type"), "image/webp");
 	assert.deepEqual(new Uint8Array(await getRes.arrayBuffer()), webpBytes);
 });
+
+test("matching If-None-Match returns 304 without body", async () => {
+	const cards = new FakeCards();
+	cards.seed(FIXTURE_KEY, JPEG);
+	const first = await call(FIXTURE, {}, envOf(cards));
+	assert.equal(first.status, 200);
+	const etag = first.headers.get("etag") ?? "";
+	assert.ok(etag.length > 0);
+	const hit = await call(
+		FIXTURE,
+		{ headers: { "if-none-match": etag } },
+		envOf(cards),
+	);
+	assert.equal(hit.status, 304);
+	assert.equal(hit.headers.get("etag"), etag);
+	assert.equal(await hit.text(), "");
+	const headHit = await call(
+		FIXTURE,
+		{ method: "HEAD", headers: { "if-none-match": `W/${etag}` } },
+		envOf(cards),
+	);
+	assert.equal(headHit.status, 304);
+});

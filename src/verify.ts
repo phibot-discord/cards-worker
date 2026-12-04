@@ -99,21 +99,58 @@ async function hmac(
 	);
 }
 
+const signingKeyCache = new Map<string, Promise<CryptoKey>>();
+const tokenKeyCache = new Map<
+	string,
+	Promise<{ aes: CryptoKey; mac: CryptoKey }>
+>();
+const KEY_CACHE_MAX = 16;
+
+function boundedSet<K, V>(map: Map<K, V>, k: K, v: V): V {
+	if (map.size >= KEY_CACHE_MAX) {
+		const oldest = map.keys().next().value;
+		if (oldest !== undefined) map.delete(oldest);
+	}
+	map.set(k, v);
+	return v;
+}
+
+function dailySigningKey(secret: string, day: string): Promise<CryptoKey> {
+	const cacheKey = `${day}\0${secret}`;
+	const hit = signingKeyCache.get(cacheKey);
+	if (hit) return hit;
+	const p = (async () => {
+		let key = await hmac(encoder.encode(`AWS4${secret}`), day);
+		for (const part of [REGION, SERVICE, "aws4_request"]) {
+			key = await hmac(key, part);
+		}
+		return crypto.subtle.importKey(
+			"raw",
+			key,
+			{ name: "HMAC", hash: "SHA-256" },
+			false,
+			["sign"],
+		);
+	})();
+	return boundedSet(signingKeyCache, cacheKey, p);
+}
+
 export async function signCanonical(
 	canonical: string,
 	secret: string,
 	amzDate: string,
 ): Promise<string> {
-	const digest = await crypto.subtle.digest(
-		"SHA-256",
-		encoder.encode(canonical),
-	);
+	const [digest, key] = await Promise.all([
+		crypto.subtle.digest("SHA-256", encoder.encode(canonical)),
+		dailySigningKey(secret, amzDate.slice(0, 8)),
+	]);
 	const toSign = [ALGORITHM, amzDate, credentialScope(amzDate), hex(digest)];
-	let key = await hmac(encoder.encode(`AWS4${secret}`), amzDate.slice(0, 8));
-	for (const part of [REGION, SERVICE, "aws4_request"]) {
-		key = await hmac(key, part);
-	}
-	return hex((await hmac(key, toSign.join("\n"))).buffer);
+	const sig = await crypto.subtle.sign(
+		"HMAC",
+		key,
+		encoder.encode(toSign.join("\n")),
+	);
+	return hex(sig);
 }
 
 export function equalText(a: string, b: string): boolean {
@@ -206,17 +243,35 @@ export async function pathKey(
 	);
 }
 
+function tokenKeys(
+	secret: string,
+): Promise<{ aes: CryptoKey; mac: CryptoKey }> {
+	const hit = tokenKeyCache.get(secret);
+	if (hit) return hit;
+	const p = pathKey(secret).then(async (bytes) => {
+		const [aes, mac] = await Promise.all([
+			crypto.subtle.importKey("raw", bytes, "AES-GCM", false, ["decrypt"]),
+			crypto.subtle.importKey(
+				"raw",
+				bytes,
+				{ name: "HMAC", hash: "SHA-256" },
+				false,
+				["sign"],
+			),
+		]);
+		return { aes, mac };
+	});
+	return boundedSet(tokenKeyCache, secret, p);
+}
+
 export async function openCardToken(
 	token: string,
 	secret: string,
 ): Promise<string | undefined> {
 	const raw = fromBase64Url(token);
 	if (!raw || raw.length <= NONCE_BYTES + TAG_BYTES) return undefined;
-	const bytes = await pathKey(secret);
+	const { aes, mac } = await tokenKeys(secret);
 	const nonce = raw.slice(0, NONCE_BYTES);
-	const aes = await crypto.subtle.importKey("raw", bytes, "AES-GCM", false, [
-		"decrypt",
-	]);
 	let key: string;
 	try {
 		key = decoder.decode(
@@ -229,7 +284,9 @@ export async function openCardToken(
 	} catch {
 		return undefined;
 	}
-	const expected = (await hmac(bytes, key)).slice(0, NONCE_BYTES);
+	const expected = new Uint8Array(
+		await crypto.subtle.sign("HMAC", mac, encoder.encode(key)),
+	).slice(0, NONCE_BYTES);
 	return equalText(hex(expected.buffer), hex(nonce.buffer)) ? key : undefined;
 }
 
