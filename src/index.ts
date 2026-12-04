@@ -1,0 +1,298 @@
+import type { Env, R2Object } from "./env.ts";
+import {
+	type CardRoute,
+	contentTypeForKey,
+	signedPath,
+	type Verified,
+	type VerifiedLink,
+	verifyRequest,
+} from "./verify.ts";
+
+const ROBOTS = "User-agent: *\nDisallow: /\n";
+const DEFAULT_CACHE_CONTROL = "private, max-age=3600";
+const CORS_METHODS = "GET, HEAD";
+const MAX_BODY_BYTES = 16 * 1024 * 1024;
+const PURGE_MAX = 2000;
+const PURGE_PAGE = 1000;
+
+type Path = "robots" | CardRoute;
+
+const ALLOW: Record<Path, string[]> = {
+	robots: ["GET", "HEAD"],
+	c: ["GET", "HEAD", "PUT", "DELETE"],
+	l: ["GET", "HEAD"],
+	p: ["DELETE"],
+};
+
+const OPERATION: Record<string, string> = {
+	"c GET": "read",
+	"c HEAD": "read",
+	"c PUT": "store",
+	"c DELETE": "delete",
+	"l GET": "lookup",
+	"l HEAD": "lookup",
+	"p DELETE": "purge",
+};
+
+function allowedOrigin(req: Request, env: Env): string | undefined {
+	const origin = req.headers.get("origin");
+	if (!origin) return undefined;
+	const allowed = (env.ALLOWED_ORIGINS ?? "").split(",").map((o) => o.trim());
+	return allowed.includes(origin) ? origin : undefined;
+}
+
+function headers(
+	req: Request,
+	env: Env,
+	fields: Record<string, string>,
+): Headers {
+	const out = new Headers(fields);
+	out.set("Vary", "Origin");
+	out.set("X-Content-Type-Options", "nosniff");
+	out.set("X-Robots-Tag", "noindex");
+	const origin = allowedOrigin(req, env);
+	if (origin) out.set("Access-Control-Allow-Origin", origin);
+	return out;
+}
+
+function text(
+	req: Request,
+	env: Env,
+	status: number,
+	body: string,
+	fields: Record<string, string> = {},
+): Response {
+	return new Response(req.method === "HEAD" ? null : body, {
+		status,
+		headers: headers(req, env, {
+			"Content-Type": "text/plain; charset=utf-8",
+			"Cache-Control": "no-store",
+			...fields,
+		}),
+	});
+}
+
+function json(req: Request, env: Env, body: unknown): Response {
+	return new Response(req.method === "HEAD" ? null : JSON.stringify(body), {
+		status: 200,
+		headers: headers(req, env, {
+			"Content-Type": "application/json; charset=utf-8",
+			"Cache-Control": "no-store",
+		}),
+	});
+}
+
+function notAllowed(req: Request, env: Env, methods: string[]): Response {
+	return text(req, env, 405, "method not allowed\n", {
+		Allow: [...methods, "OPTIONS"].join(", "),
+	});
+}
+
+function card(
+	req: Request,
+	env: Env,
+	object: R2Object,
+	body: ReadableStream | null,
+	link: VerifiedLink,
+): Response {
+	const fields: Record<string, string> = {
+		"Content-Type":
+			object.httpMetadata?.contentType || contentTypeForKey(link.key),
+		"Content-Length": String(object.size),
+		ETag: object.httpEtag,
+		"Cache-Control": link.cacheControl ?? DEFAULT_CACHE_CONTROL,
+	};
+	if (link.disposition) fields["Content-Disposition"] = link.disposition;
+	return new Response(body, {
+		status: 200,
+		headers: headers(req, env, fields),
+	});
+}
+
+async function read(
+	req: Request,
+	env: Env,
+	link: VerifiedLink,
+): Promise<Response> {
+	if (req.method === "HEAD") {
+		const object = await env.CARDS.head(link.key);
+		return object
+			? card(req, env, object, null, link)
+			: text(req, env, 404, "not found\n");
+	}
+	const object = await env.CARDS.get(link.key);
+	return object
+		? card(req, env, object, object.body, link)
+		: text(req, env, 404, "not found\n");
+}
+
+async function readBody(req: Request): Promise<Uint8Array | "empty" | "large"> {
+	const declared = Number(req.headers.get("content-length") ?? "");
+	if (Number.isFinite(declared) && declared > MAX_BODY_BYTES) return "large";
+	if (!req.body) return "empty";
+	const reader = req.body.getReader();
+	const chunks: Uint8Array[] = [];
+	let size = 0;
+	for (;;) {
+		const { done, value } = await reader.read();
+		if (done) break;
+		size += value.byteLength;
+		if (size > MAX_BODY_BYTES) {
+			await reader.cancel();
+			return "large";
+		}
+		chunks.push(value);
+	}
+	if (size === 0) return "empty";
+	const out = new Uint8Array(size);
+	let at = 0;
+	for (const chunk of chunks) {
+		out.set(chunk, at);
+		at += chunk.byteLength;
+	}
+	return out;
+}
+
+async function store(
+	req: Request,
+	env: Env,
+	link: VerifiedLink,
+): Promise<Response> {
+	const body = await readBody(req);
+	if (body === "large") return text(req, env, 413, "too large\n");
+	if (body === "empty") return text(req, env, 400, "no body\n");
+	await env.CARDS.put(link.key, body, {
+		httpMetadata: {
+			contentType: link.storeContentType ?? contentTypeForKey(link.key),
+			...(link.storeCacheControl
+				? { cacheControl: link.storeCacheControl }
+				: {}),
+		},
+	});
+	return json(req, env, { ok: true });
+}
+
+async function lookup(
+	req: Request,
+	env: Env,
+	key: string,
+	partialKey: string,
+): Promise<Response> {
+	const [saved, partial] = await Promise.all([
+		env.CARDS.head(key),
+		env.CARDS.head(partialKey),
+	]);
+	return json(req, env, {
+		card: saved ? { uploaded: saved.uploaded.getTime() } : null,
+		partial: partial
+			? {
+					cacheControl: partial.httpMetadata?.cacheControl ?? "",
+					uploaded: partial.uploaded.getTime(),
+				}
+			: null,
+	});
+}
+
+async function purge(
+	req: Request,
+	env: Env,
+	prefix: string,
+	keep: string | undefined,
+): Promise<Response> {
+	let cursor: string | undefined;
+	let listed = 0;
+	let deleted = 0;
+	for (;;) {
+		const page = await env.CARDS.list({
+			prefix,
+			limit: Math.min(PURGE_PAGE, PURGE_MAX - listed),
+			...(cursor ? { cursor } : {}),
+		});
+		listed += page.objects.length;
+		const keys = page.objects
+			.map((o) => o.key)
+			.filter((k) => k.startsWith(prefix) && !(keep && k.startsWith(keep)));
+		if (keys.length) {
+			await env.CARDS.delete(keys);
+			deleted += keys.length;
+		}
+		const more = page.truncated && Boolean(page.cursor);
+		if (!more || listed >= PURGE_MAX) {
+			return json(req, env, { deleted, truncated: more });
+		}
+		cursor = page.cursor;
+	}
+}
+
+function answer(req: Request, env: Env, verified: Verified): Promise<Response> {
+	if (verified.route === "l") {
+		return lookup(req, env, verified.key, verified.partial);
+	}
+	if (verified.route === "p") {
+		return purge(req, env, verified.prefix, verified.keep);
+	}
+	if (req.method === "PUT") return store(req, env, verified);
+	if (req.method === "DELETE") {
+		return env.CARDS.delete(verified.key).then(
+			() =>
+				new Response(null, {
+					status: 204,
+					headers: headers(req, env, { "Cache-Control": "no-store" }),
+				}),
+		);
+	}
+	return read(req, env, verified);
+}
+
+export async function handle(
+	req: Request,
+	env: Env,
+	now: number,
+): Promise<Response> {
+	if (req.method === "OPTIONS") {
+		return new Response(null, {
+			status: 204,
+			headers: headers(req, env, {
+				"Access-Control-Allow-Methods": CORS_METHODS,
+				"Access-Control-Max-Age": "86400",
+				"Cache-Control": "no-store",
+			}),
+		});
+	}
+	if (!ALLOW.c.includes(req.method)) return notAllowed(req, env, ALLOW.c);
+	const url = new URL(req.url);
+	const path: Path | undefined =
+		url.pathname === "/robots.txt" ? "robots" : signedPath(url.pathname)?.route;
+	if (!path) return text(req, env, 404, "not found\n");
+	if (!ALLOW[path].includes(req.method)) {
+		return notAllowed(req, env, ALLOW[path]);
+	}
+	if (path === "robots") {
+		return text(req, env, 200, ROBOTS, {
+			"Cache-Control": "public, max-age=86400",
+		});
+	}
+	const id = env.CARD_KEY_ID?.trim();
+	const secret = env.CARD_KEY_SECRET?.trim();
+	if (!id || !secret) {
+		console.error("card key is not configured");
+		return text(req, env, 503, "unavailable\n");
+	}
+	const verified = await verifyRequest(url, { id, secret }, now, req.method);
+	if (!verified) return text(req, env, 403, "forbidden\n");
+	try {
+		return await answer(req, env, verified);
+	} catch (err) {
+		console.error(
+			`card ${OPERATION[`${path} ${req.method}`] ?? "request"} failed`,
+			err instanceof Error ? err.name : "error",
+		);
+		return text(req, env, 502, "unavailable\n");
+	}
+}
+
+export default {
+	fetch(req: Request, env: Env): Promise<Response> {
+		return handle(req, env, Date.now());
+	},
+};

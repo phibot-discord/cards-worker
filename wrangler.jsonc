@@ -1,0 +1,31 @@
+{
+	"name": "phi-cards",
+	"main": "src/index.ts",
+	"compatibility_date": "2026-12-04",
+	"account_id": "84f15756736ca53a547ffa05d311056f",
+	"workers_dev": false,
+	"preview_urls": false,
+	"routes": [
+		{ "pattern": "cards.phibot.dev", "custom_domain": true },
+		{ "pattern": "img.phibot.dev", "custom_domain": true }
+	],
+	"r2_buckets": [
+		{
+			"binding": "CARDS",
+			"bucket_name": "phi-web-cache"
+		}
+	],
+	"vars": {
+		"ALLOWED_ORIGINS": "https://phibot.dev,https://www.phibot.dev,https://phi.yuemiyuki.dev,https://pv.phibot.dev,http://localhost:3000,http://localhost:3123,http://localhost:3471"
+	},
+	"observability": {
+		"enabled": true,
+		"logs": {
+			"enabled": true,
+			"invocation_logs": false
+		},
+		"traces": {
+			"enabled": true
+		}
+	}
+}

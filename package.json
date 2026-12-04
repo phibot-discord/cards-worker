@@ -1,0 +1,17 @@
+{
+	"name": "phi-cards",
+	"private": true,
+	"type": "module",
+	"scripts": {
+		"deploy": "wrangler deploy",
+		"dev": "wrangler dev --local-upstream localhost:8787",
+		"test": "node --experimental-strip-types --test src/*.test.ts",
+		"fmt": "pnpx @biomejs/biome format --write",
+		"typecheck": "tsc --noEmit"
+	},
+	"devDependencies": {
+		"typescript": "^7.0.2",
+		"wrangler": "^4.148.0"
+	},
+	"packageManager": "pnpm@11.25.0"
+}

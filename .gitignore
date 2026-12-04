@@ -1,0 +1,13 @@
+node_modules/
+.wrangler/
+.dev.vars*
+.mf/
+*.tsbuildinfo
+*.log
+.pnpm-debug.log*
+.npm
+.cache/
+
+
+.DS_Store
+Thumbs.db
