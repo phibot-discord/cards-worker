@@ -1,4 +1,4 @@
-import type { Env, R2Object } from "./env.ts";
+import type { Env, R2Object, WaitUntilCtx } from "./env.ts";
 import {
 	type CardRoute,
 	contentTypeForKey,
@@ -134,11 +134,74 @@ function notModified(
 	});
 }
 
+function isPublicCacheControl(cc: string): boolean {
+	return /(?:^|,)\s*public\b/i.test(cc) && !/(?:^|,)\s*no-store\b/i.test(cc);
+}
+
+function defaultCache(): Cache | undefined {
+	if (typeof caches === "undefined") return undefined;
+	const c = caches as unknown as { default?: Cache };
+	return c.default;
+}
+
+function publicCacheKey(req: Request, link: VerifiedLink): Request {
+	const u = new URL(req.url);
+	const keyUrl = new URL(u.pathname, u.origin);
+	if (link.cacheControl) {
+		keyUrl.searchParams.set("response-cache-control", link.cacheControl);
+	}
+	if (link.disposition) {
+		keyUrl.searchParams.set("response-content-disposition", link.disposition);
+	}
+	return new Request(keyUrl.toString(), { method: "GET" });
+}
+
+function edgeResponse(
+	req: Request,
+	env: Env,
+	cached: Response,
+	link: VerifiedLink,
+): Response {
+	const etag = cached.headers.get("etag");
+	const inm = req.headers.get("if-none-match");
+	if (etag && etagMatches(inm, etag)) {
+		void cached.body?.cancel().catch(() => undefined);
+		return new Response(null, {
+			status: 304,
+			headers: headers(req, env, {
+				ETag: etag,
+				"Cache-Control": link.cacheControl ?? DEFAULT_CACHE_CONTROL,
+			}),
+		});
+	}
+	const outHeaders = new Headers(cached.headers);
+	outHeaders.set("Vary", "Origin");
+	outHeaders.set("X-Content-Type-Options", "nosniff");
+	outHeaders.set("X-Robots-Tag", "noindex");
+	const origin = allowedOrigin(req, env);
+	if (origin) outHeaders.set("Access-Control-Allow-Origin", origin);
+	if (req.method === "HEAD") {
+		void cached.body?.cancel().catch(() => undefined);
+		return new Response(null, { status: 200, headers: outHeaders });
+	}
+	return new Response(cached.body, { status: 200, headers: outHeaders });
+}
+
 async function read(
 	req: Request,
 	env: Env,
 	link: VerifiedLink,
+	ctx?: WaitUntilCtx,
 ): Promise<Response> {
+	const cc = link.cacheControl ?? DEFAULT_CACHE_CONTROL;
+	const cache = isPublicCacheControl(cc) ? defaultCache() : undefined;
+	const cacheKey = cache ? publicCacheKey(req, link) : undefined;
+	if (cache && cacheKey) {
+		try {
+			const hit = await cache.match(cacheKey);
+			if (hit) return edgeResponse(req, env, hit, link);
+		} catch {}
+	}
 	const inm = req.headers.get("if-none-match");
 	if (req.method === "HEAD") {
 		const object = await env.CARDS.head(link.key);
@@ -160,6 +223,25 @@ async function read(
 	if (!body || etagMatches(inm, object.httpEtag)) {
 		if (body) await body.cancel();
 		return notModified(req, env, object, link);
+	}
+	if (cache && cacheKey) {
+		const [clientBody, cacheBody] = body.tee();
+		const cacheHeaders = new Headers({
+			"Content-Type":
+				object.httpMetadata?.contentType || contentTypeForKey(link.key),
+			"Content-Length": String(object.size),
+			ETag: object.httpEtag,
+			"Cache-Control": cc,
+		});
+		if (link.disposition) {
+			cacheHeaders.set("Content-Disposition", link.disposition);
+		}
+		const putJob = cache
+			.put(cacheKey, new Response(cacheBody, { status: 200, headers: cacheHeaders }))
+			.catch(() => undefined);
+		if (ctx) ctx.waitUntil(putJob);
+		else void putJob;
+		return card(req, env, object, clientBody, link);
 	}
 	return card(req, env, object, body, link);
 }
@@ -234,20 +316,11 @@ async function lookup(
 	req: Request,
 	env: Env,
 	key: string,
-	partialKey: string,
 ): Promise<Response> {
-	const [saved, partial] = await Promise.all([
-		env.CARDS.head(key),
-		env.CARDS.head(partialKey),
-	]);
+	const saved = await env.CARDS.head(key);
 	return json(req, env, {
 		card: saved ? { uploaded: saved.uploaded.getTime() } : null,
-		partial: partial
-			? {
-					cacheControl: partial.httpMetadata?.cacheControl ?? "",
-					uploaded: partial.uploaded.getTime(),
-				}
-			: null,
+		partial: null,
 	});
 }
 
@@ -290,9 +363,14 @@ async function purge(
 	}
 }
 
-function answer(req: Request, env: Env, verified: Verified): Promise<Response> {
+function answer(
+	req: Request,
+	env: Env,
+	verified: Verified,
+	ctx?: WaitUntilCtx,
+): Promise<Response> {
 	if (verified.route === "l") {
-		return lookup(req, env, verified.key, verified.partial);
+		return lookup(req, env, verified.key);
 	}
 	if (verified.route === "p") {
 		return purge(req, env, verified.prefix, verified.keep);
@@ -307,13 +385,14 @@ function answer(req: Request, env: Env, verified: Verified): Promise<Response> {
 				}),
 		);
 	}
-	return read(req, env, verified);
+	return read(req, env, verified, ctx);
 }
 
 export async function handle(
 	req: Request,
 	env: Env,
 	now: number,
+	ctx?: WaitUntilCtx,
 ): Promise<Response> {
 	if (req.method === "OPTIONS") {
 		return new Response(null, {
@@ -361,7 +440,7 @@ export async function handle(
 	}
 	if (!verified) return text(req, env, 403, "forbidden\n");
 	try {
-		return await answer(req, env, verified);
+		return await answer(req, env, verified, ctx);
 	} catch (err) {
 		console.error(
 			`card ${OPERATION[`${path} ${req.method}`] ?? "request"} failed`,
@@ -372,7 +451,7 @@ export async function handle(
 }
 
 export default {
-	fetch(req: Request, env: Env): Promise<Response> {
-		return handle(req, env, Date.now());
+	fetch(req: Request, env: Env, ctx?: WaitUntilCtx): Promise<Response> {
+		return handle(req, env, Date.now(), ctx);
 	},
 };

@@ -53,3 +53,7 @@ export type Env = {
 	CARD_KEY_ID?: string;
 	CARD_KEY_SECRET?: string;
 };
+
+export type WaitUntilCtx = {
+	waitUntil(promise: Promise<unknown>): void;
+};

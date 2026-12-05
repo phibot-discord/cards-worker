@@ -615,11 +615,9 @@ test("nothing is logged on the success path", async () => {
 	assert.deepEqual(seen, []);
 });
 
-test("a lookup reports the saved card and its partial, none, one or both, never cached", async () => {
+test("a lookup checks only the saved card key in one R2 head and never caches", async () => {
 	const savedAt = SIGNED_AT - 30 * 60_000;
-	const partialAt = SIGNED_AT - 5 * 60_000;
 	const jpeg = { contentType: "image/jpeg" };
-	const waiting = { ...jpeg, cacheControl: FIXTURE_STORE_CACHE };
 	const link = await signed("GET", "l", FIXTURE_KEY);
 	const cases: [string, FakeCards, unknown][] = [
 		["none", new FakeCards(), { card: null, partial: null }],
@@ -627,29 +625,6 @@ test("a lookup reports the saved card and its partial, none, one or both, never 
 			"card",
 			new FakeCards().seed(FIXTURE_KEY, JPEG, jpeg, savedAt),
 			{ card: { uploaded: savedAt }, partial: null },
-		],
-		[
-			"partial",
-			new FakeCards().seed(PARTIAL_KEY, JPEG, waiting, partialAt),
-			{
-				card: null,
-				partial: { cacheControl: FIXTURE_STORE_CACHE, uploaded: partialAt },
-			},
-		],
-		[
-			"both",
-			new FakeCards()
-				.seed(FIXTURE_KEY, JPEG, jpeg, savedAt)
-				.seed(PARTIAL_KEY, JPEG, waiting, partialAt),
-			{
-				card: { uploaded: savedAt },
-				partial: { cacheControl: FIXTURE_STORE_CACHE, uploaded: partialAt },
-			},
-		],
-		[
-			"partial without cache-control",
-			new FakeCards().seed(PARTIAL_KEY, JPEG, jpeg, partialAt),
-			{ card: null, partial: { cacheControl: "", uploaded: partialAt } },
 		],
 	];
 	for (const [name, cards, want] of cases) {
@@ -665,11 +640,93 @@ test("a lookup reports the saved card and its partial, none, one or both, never 
 		const body = await res.text();
 		assert.deepEqual(JSON.parse(body), want, name);
 		assert.doesNotMatch(body, /u1|cards/);
-		assert.deepEqual(
-			cards.ops,
-			[`head ${FIXTURE_KEY}`, `head ${PARTIAL_KEY}`],
-			name,
+		assert.deepEqual(cards.ops, [`head ${FIXTURE_KEY}`], name);
+	}
+});
+
+test("public card links use caches.default without leaking Vary: Origin into the cache entry, while private links bypass edge cache", async () => {
+	const cards = stored();
+	const store = new Map<string, Response>();
+	const pending: Promise<unknown>[] = [];
+	const origCaches = globalThis.caches;
+	(globalThis as Record<string, unknown>).caches = {
+		default: {
+			match: async (req: Request) => store.get(req.url)?.clone(),
+			put: async (req: Request, res: Response) => {
+				const bytes = new Uint8Array(await res.arrayBuffer());
+				store.set(
+					req.url,
+					new Response(bytes, { status: res.status, headers: res.headers }),
+				);
+			},
+		},
+	};
+	const ctx = {
+		waitUntil(p: Promise<unknown>) {
+			pending.push(p);
+		},
+	};
+	try {
+		const pub1 = await signLink({
+			query: { "response-cache-control": "public, max-age=3600" },
+			date: "20261201T060000Z",
+		});
+		const pub2 = await signLink({
+			query: { "response-cache-control": "public, max-age=3600" },
+			date: "20261201T070000Z",
+		});
+		const first = await handle(
+			new Request(pub1, { headers: { origin: ORIGIN } }),
+			envOf(cards),
+			SIGNED_AT,
+			ctx,
 		);
+		assert.equal(first.status, 200);
+		assert.deepEqual(new Uint8Array(await first.arrayBuffer()), JPEG);
+		assert.equal(first.headers.get("access-control-allow-origin"), ORIGIN);
+		await Promise.all(pending);
+		assert.equal(store.size, 1);
+		const cached = [...store.values()][0]!;
+		assert.equal(cached.headers.get("vary"), null);
+		assert.equal(cached.headers.get("access-control-allow-origin"), null);
+
+		const second = await handle(
+			new Request(pub2, { headers: { origin: ORIGIN } }),
+			envOf(cards),
+			SIGNED_AT + 3_600_000,
+			ctx,
+		);
+		assert.equal(second.status, 200);
+		assert.deepEqual(new Uint8Array(await second.arrayBuffer()), JPEG);
+		assert.equal(second.headers.get("access-control-allow-origin"), ORIGIN);
+		assert.equal(second.headers.get("vary"), "Origin");
+		assert.deepEqual(cards.ops, [`get ${FIXTURE_KEY}`]);
+
+		const etag = first.headers.get("etag");
+		assert.ok(etag);
+		const notMod = await handle(
+			new Request(pub2, {
+				headers: { origin: ORIGIN, "if-none-match": etag },
+			}),
+			envOf(cards),
+			SIGNED_AT + 3_600_000,
+			ctx,
+		);
+		assert.equal(notMod.status, 304);
+		assert.equal(notMod.headers.get("access-control-allow-origin"), ORIGIN);
+		assert.deepEqual(cards.ops, [`get ${FIXTURE_KEY}`]);
+
+		const priv = await handle(
+			new Request(FIXTURE),
+			envOf(cards),
+			SIGNED_AT,
+			ctx,
+		);
+		assert.equal(priv.status, 200);
+		await priv.arrayBuffer();
+		assert.equal(store.size, 1);
+	} finally {
+		(globalThis as Record<string, unknown>).caches = origCaches;
 	}
 });
 
