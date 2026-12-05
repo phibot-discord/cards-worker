@@ -14,6 +14,7 @@ const CORS_METHODS = "GET, HEAD";
 const MAX_BODY_BYTES = 16 * 1024 * 1024;
 const PURGE_MAX = 2000;
 const PURGE_PAGE = 1000;
+const PURGE_MAX_PAGES = 10;
 
 type Path = "robots" | CardRoute;
 
@@ -147,7 +148,9 @@ async function read(
 			: card(req, env, object, null, link);
 	}
 	const object = inm
-		? await env.CARDS.get(link.key, { onlyIf: req.headers })
+		? await env.CARDS.get(link.key, {
+				onlyIf: new Headers({ "if-none-match": inm }),
+			})
 		: await env.CARDS.get(link.key);
 	if (!object) return text(req, env, 404, "not found\n");
 	const body =
@@ -162,23 +165,43 @@ async function read(
 }
 
 async function readBody(req: Request): Promise<Uint8Array | "empty" | "large"> {
-	const declared = Number(req.headers.get("content-length") ?? "");
-	if (Number.isFinite(declared) && declared > MAX_BODY_BYTES) return "large";
+	const declaredRaw = req.headers.get("content-length");
+	const declared = declaredRaw !== null ? Number(declaredRaw) : Number.NaN;
+	if (Number.isFinite(declared) && declared > MAX_BODY_BYTES) {
+		await req.body?.cancel().catch(() => undefined);
+		return "large";
+	}
 	if (!req.body) return "empty";
 	const reader = req.body.getReader();
+	let fixed =
+		Number.isInteger(declared) && declared > 0 && declared <= MAX_BODY_BYTES
+			? new Uint8Array(declared)
+			: undefined;
 	const chunks: Uint8Array[] = [];
 	let size = 0;
 	for (;;) {
 		const { done, value } = await reader.read();
 		if (done) break;
-		size += value.byteLength;
-		if (size > MAX_BODY_BYTES) {
-			await reader.cancel();
+		if (size + value.byteLength > MAX_BODY_BYTES) {
+			await reader.cancel().catch(() => undefined);
 			return "large";
 		}
-		chunks.push(value);
+		if (fixed) {
+			if (size + value.byteLength <= fixed.byteLength) {
+				fixed.set(value, size);
+			} else {
+				if (size > 0) chunks.push(fixed.subarray(0, size));
+				fixed = undefined;
+				chunks.push(value);
+			}
+		} else {
+			chunks.push(value);
+		}
+		size += value.byteLength;
 	}
 	if (size === 0) return "empty";
+	if (fixed) return size === fixed.byteLength ? fixed : fixed.subarray(0, size);
+	if (chunks.length === 1) return chunks[0]!;
 	const out = new Uint8Array(size);
 	let at = 0;
 	for (const chunk of chunks) {
@@ -235,9 +258,12 @@ async function purge(
 	keep: string | undefined,
 ): Promise<Response> {
 	let cursor: string | undefined;
+	const seenCursors = new Set<string>();
 	let listed = 0;
 	let deleted = 0;
+	let pages = 0;
 	for (;;) {
+		pages += 1;
 		const page = await env.CARDS.list({
 			prefix,
 			limit: Math.min(PURGE_PAGE, PURGE_MAX - listed),
@@ -251,11 +277,16 @@ async function purge(
 			await env.CARDS.delete(keys);
 			deleted += keys.length;
 		}
-		const more = page.truncated && Boolean(page.cursor);
-		if (!more || listed >= PURGE_MAX) {
+		const next = page.cursor;
+		const more = page.truncated && Boolean(next);
+		if (!more || listed >= PURGE_MAX || pages >= PURGE_MAX_PAGES) {
 			return json(req, env, { deleted, truncated: more });
 		}
-		cursor = page.cursor;
+		if (!next || seenCursors.has(next)) {
+			return json(req, env, { deleted, truncated: true });
+		}
+		seenCursors.add(next);
+		cursor = next;
 	}
 }
 
@@ -295,7 +326,12 @@ export async function handle(
 		});
 	}
 	if (!ALLOW.c.includes(req.method)) return notAllowed(req, env, ALLOW.c);
-	const url = new URL(req.url);
+	let url: URL;
+	try {
+		url = new URL(req.url);
+	} catch {
+		return text(req, env, 400, "bad request\n");
+	}
 	const path: Path | undefined =
 		url.pathname === "/robots.txt" ? "robots" : signedPath(url.pathname)?.route;
 	if (!path) return text(req, env, 404, "not found\n");
@@ -313,7 +349,16 @@ export async function handle(
 		console.error("card key is not configured");
 		return text(req, env, 503, "unavailable\n");
 	}
-	const verified = await verifyRequest(url, { id, secret }, now, req.method);
+	let verified: Verified | undefined;
+	try {
+		verified = await verifyRequest(url, { id, secret }, now, req.method);
+	} catch (err) {
+		console.error(
+			"card verify failed",
+			err instanceof Error ? err.name : "error",
+		);
+		return text(req, env, 503, "unavailable\n");
+	}
 	if (!verified) return text(req, env, 403, "forbidden\n");
 	try {
 		return await answer(req, env, verified);

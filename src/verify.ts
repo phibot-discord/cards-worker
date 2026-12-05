@@ -99,11 +99,15 @@ async function hmac(
 	);
 }
 
-const signingKeyCache = new Map<string, Promise<CryptoKey>>();
-const tokenKeyCache = new Map<
-	string,
-	Promise<{ aes: CryptoKey; mac: CryptoKey }>
->();
+type TokenKeyPair = {
+	aes: CryptoKey;
+	mac: CryptoKey;
+	sepAes: CryptoKey;
+	sepMac: CryptoKey;
+};
+
+const signingKeyCache = new Map<string, CryptoKey>();
+const tokenKeyCache = new Map<string, TokenKeyPair>();
 const KEY_CACHE_MAX = 16;
 
 function boundedSet<K, V>(map: Map<K, V>, k: K, v: V): V {
@@ -115,24 +119,25 @@ function boundedSet<K, V>(map: Map<K, V>, k: K, v: V): V {
 	return v;
 }
 
-function dailySigningKey(secret: string, day: string): Promise<CryptoKey> {
+async function dailySigningKey(
+	secret: string,
+	day: string,
+): Promise<CryptoKey> {
 	const cacheKey = `${day}\0${secret}`;
 	const hit = signingKeyCache.get(cacheKey);
 	if (hit) return hit;
-	const p = (async () => {
-		let key = await hmac(encoder.encode(`AWS4${secret}`), day);
-		for (const part of [REGION, SERVICE, "aws4_request"]) {
-			key = await hmac(key, part);
-		}
-		return crypto.subtle.importKey(
-			"raw",
-			key,
-			{ name: "HMAC", hash: "SHA-256" },
-			false,
-			["sign"],
-		);
-	})();
-	return boundedSet(signingKeyCache, cacheKey, p);
+	let key = await hmac(encoder.encode(`AWS4${secret}`), day);
+	for (const part of [REGION, SERVICE, "aws4_request"]) {
+		key = await hmac(key, part);
+	}
+	const imported = await crypto.subtle.importKey(
+		"raw",
+		key,
+		{ name: "HMAC", hash: "SHA-256" },
+		false,
+		["sign"],
+	);
+	return boundedSet(signingKeyCache, cacheKey, imported);
 }
 
 export async function signCanonical(
@@ -232,45 +237,58 @@ export function partialKeyOf(key: string): string | undefined {
 	return key.startsWith(SAVED) ? PARTIAL + key.slice(SAVED.length) : undefined;
 }
 
-export async function pathKey(
+async function derivedKey(
+	domain: string,
 	secret: string,
 ): Promise<Uint8Array<ArrayBuffer>> {
 	return new Uint8Array(
 		await crypto.subtle.digest(
 			"SHA-256",
-			encoder.encode(`phi-card-path\n${secret}`),
+			encoder.encode(`${domain}\n${secret}`),
 		),
 	);
 }
 
-function tokenKeys(
+export async function pathKey(
 	secret: string,
-): Promise<{ aes: CryptoKey; mac: CryptoKey }> {
-	const hit = tokenKeyCache.get(secret);
-	if (hit) return hit;
-	const p = pathKey(secret).then(async (bytes) => {
-		const [aes, mac] = await Promise.all([
-			crypto.subtle.importKey("raw", bytes, "AES-GCM", false, ["decrypt"]),
-			crypto.subtle.importKey(
-				"raw",
-				bytes,
-				{ name: "HMAC", hash: "SHA-256" },
-				false,
-				["sign"],
-			),
-		]);
-		return { aes, mac };
-	});
-	return boundedSet(tokenKeyCache, secret, p);
+): Promise<Uint8Array<ArrayBuffer>> {
+	return derivedKey("phi-card-path", secret);
 }
 
-export async function openCardToken(
-	token: string,
-	secret: string,
+async function tokenKeys(secret: string): Promise<TokenKeyPair> {
+	const hit = tokenKeyCache.get(secret);
+	if (hit) return hit;
+	const [legacyBytes, encBytes, macBytes] = await Promise.all([
+		pathKey(secret),
+		derivedKey("phi-card-enc", secret),
+		derivedKey("phi-card-mac", secret),
+	]);
+	const [aes, mac, sepAes, sepMac] = await Promise.all([
+		crypto.subtle.importKey("raw", legacyBytes, "AES-GCM", false, ["decrypt"]),
+		crypto.subtle.importKey(
+			"raw",
+			legacyBytes,
+			{ name: "HMAC", hash: "SHA-256" },
+			false,
+			["sign"],
+		),
+		crypto.subtle.importKey("raw", encBytes, "AES-GCM", false, ["decrypt"]),
+		crypto.subtle.importKey(
+			"raw",
+			macBytes,
+			{ name: "HMAC", hash: "SHA-256" },
+			false,
+			["sign"],
+		),
+	]);
+	return boundedSet(tokenKeyCache, secret, { aes, mac, sepAes, sepMac });
+}
+
+async function openWithKeys(
+	raw: Uint8Array<ArrayBuffer>,
+	aes: CryptoKey,
+	mac: CryptoKey,
 ): Promise<string | undefined> {
-	const raw = fromBase64Url(token);
-	if (!raw || raw.length <= NONCE_BYTES + TAG_BYTES) return undefined;
-	const { aes, mac } = await tokenKeys(secret);
 	const nonce = raw.slice(0, NONCE_BYTES);
 	let key: string;
 	try {
@@ -288,6 +306,19 @@ export async function openCardToken(
 		await crypto.subtle.sign("HMAC", mac, encoder.encode(key)),
 	).slice(0, NONCE_BYTES);
 	return equalText(hex(expected.buffer), hex(nonce.buffer)) ? key : undefined;
+}
+
+export async function openCardToken(
+	token: string,
+	secret: string,
+): Promise<string | undefined> {
+	const raw = fromBase64Url(token);
+	if (!raw || raw.length <= NONCE_BYTES + TAG_BYTES) return undefined;
+	const keys = await tokenKeys(secret);
+	return (
+		(await openWithKeys(raw, keys.aes, keys.mac)) ??
+		(await openWithKeys(raw, keys.sepAes, keys.sepMac))
+	);
 }
 
 function queryParams(search: string): Map<string, string> | undefined {

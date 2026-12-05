@@ -63,12 +63,24 @@ class FakeCards implements R2Bucket {
 		};
 	}
 
-	async get(key: string) {
+	lastOnlyIf: Headers | undefined;
+
+	async get(key: string, options?: { onlyIf?: Headers }) {
 		this.touch("get", key);
+		this.lastOnlyIf = options?.onlyIf;
 		const found = this.objects.get(key);
 		if (!found) return null;
+		const obj = this.object(key, found);
+		const inm = options?.onlyIf?.get("if-none-match");
+		const im = options?.onlyIf?.get("if-match");
+		if (
+			(inm && inm.replace(/^W\//i, "") === obj.httpEtag) ||
+			(im && im !== obj.httpEtag)
+		) {
+			return obj;
+		}
 		return {
-			...this.object(key, found),
+			...obj,
 			body: new Blob([found.bytes]).stream(),
 		};
 	}
@@ -1030,4 +1042,12 @@ test("matching If-None-Match returns 304 without body", async () => {
 		envOf(cards),
 	);
 	assert.equal(headHit.status, 304);
+	const mismatchWithIfMatch = await call(
+		FIXTURE,
+		{ headers: { "if-none-match": '"other"', "if-match": '"wrong"' } },
+		envOf(cards),
+	);
+	assert.equal(mismatchWithIfMatch.status, 200);
+	assert.equal(cards.lastOnlyIf?.get("if-match"), null);
+	assert.equal(cards.lastOnlyIf?.get("if-none-match"), '"other"');
 });
